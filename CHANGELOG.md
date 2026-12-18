@@ -25,6 +25,15 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Email goes out through the Gmail API — 1,339 checks
+Railway's Free, Trial and Hobby plans block outgoing SMTP, so the outbox can
+now send through the Gmail API over HTTPS instead. Three settings —
+`PORTAL_GMAIL_CLIENT_ID`, `PORTAL_GMAIL_CLIENT_SECRET`,
+`PORTAL_GMAIL_REFRESH_TOKEN` — switch it on, and it wins over an SMTP host.
+The access token lives in memory and is renewed once when Google refuses it;
+a refused sign-in keeps the message for the next try, and the error kept in
+the outbox is Google's short reason, never a key or token. No new dependency.
+
 ### Officials' course certificates come from the exam system
 Officials sit their course in TransCOM's exam system. A meet's Schedule tab now
 has a card for that. It downloads the panel as an invite list the exam system

@@ -1704,8 +1704,19 @@ says which rate produced it and when.
 | `PORTAL_FX_TIMEOUT` | `6` | Seconds to wait on the rate source |
 | `PORTAL_USD_THB` | `36.0` | Last-resort rate when there is no live or cached one |
 
-Email (all optional — without `PORTAL_SMTP_HOST` nothing is queued and the
-portal stays in-app only): `PORTAL_SMTP_HOST`, `PORTAL_SMTP_PORT` (587),
+Email (all optional — with neither the Gmail API nor `PORTAL_SMTP_HOST` set
+nothing is queued and the portal stays in-app only).
+
+Through the Gmail API, over HTTPS — use this on Railway, whose Free, Trial and
+Hobby plans block outgoing SMTP: `PORTAL_GMAIL_CLIENT_ID`,
+`PORTAL_GMAIL_CLIENT_SECRET` and `PORTAL_GMAIL_REFRESH_TOKEN` (an OAuth client of
+your own with the `gmail.send` scope), and optionally `PORTAL_GMAIL_FROM` (an
+address or alias of that Google account; `PORTAL_COMPANY_EMAIL` otherwise).
+When all three are set the Gmail API is used even if an SMTP host is also set.
+The access token is kept in memory and renewed when Google refuses it; errors
+in the outbox show Google's short reason, never a key or token.
+
+Through an SMTP server: `PORTAL_SMTP_HOST`, `PORTAL_SMTP_PORT` (587),
 `PORTAL_SMTP_USER`, `PORTAL_SMTP_PASSWORD`, `PORTAL_SMTP_FROM`,
 `PORTAL_SMTP_TLS` (STARTTLS, on by default), `PORTAL_EMAIL_INTERVAL`,
 `PORTAL_EMAIL_ATTEMPTS`, and `PORTAL_BASE_URL` so links in emails point

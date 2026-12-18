@@ -64,11 +64,13 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 import zipfile
 from collections import Counter
 from email.message import EmailMessage
+from email.utils import formataddr
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -2139,6 +2141,13 @@ SMTP_PASSWORD = os.environ.get("PORTAL_SMTP_PASSWORD") or ""
 SMTP_FROM = os.environ.get("PORTAL_SMTP_FROM") or "no-reply@localhost"
 SMTP_STARTTLS = (os.environ.get("PORTAL_SMTP_TLS") or "1") not in ("0", "false", "no")
 SMTP_TIMEOUT = float(os.environ.get("PORTAL_SMTP_TIMEOUT") or 10)
+# Or the Gmail API over HTTPS, for hosts that block outgoing SMTP (Railway
+# below the Pro plan). An OAuth client and a refresh token for the account
+# that sends; when all three are set they win over SMTP.
+GMAIL_CLIENT_ID = os.environ.get("PORTAL_GMAIL_CLIENT_ID") or ""
+GMAIL_CLIENT_SECRET = os.environ.get("PORTAL_GMAIL_CLIENT_SECRET") or ""
+GMAIL_REFRESH_TOKEN = os.environ.get("PORTAL_GMAIL_REFRESH_TOKEN") or ""
+GMAIL_FROM = os.environ.get("PORTAL_GMAIL_FROM") or ""
 EMAIL_MAX_ATTEMPTS = int(os.environ.get("PORTAL_EMAIL_ATTEMPTS") or 5)
 EMAIL_INTERVAL_SECONDS = float(os.environ.get("PORTAL_EMAIL_INTERVAL") or 60)
 BASE_URL = (os.environ.get("PORTAL_BASE_URL") or "").rstrip("/")
@@ -5041,8 +5050,22 @@ def notify(conn, user_ids, kind, body, order_id=None, exclude=None, email=None):
 # so a slow or broken mail server never slows a page down or loses a message.
 # --------------------------------------------------------------------------
 
+def email_transport():
+    """'gmail', 'smtp' or '' (no mail goes out)."""
+    if GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN:
+        return "gmail"
+    return "smtp" if SMTP_HOST else ""
+
+
 def email_enabled():
-    return bool(SMTP_HOST)
+    return bool(email_transport())
+
+
+def email_route_label():
+    """How mail leaves, for the outbox page and the start-up line."""
+    if email_transport() == "gmail":
+        return "Gmail API"
+    return f"{SMTP_HOST}:{SMTP_PORT}" if SMTP_HOST else ""
 
 
 def queue_email(conn, to_email, subject, body, to_name=None, order_id=None, kind=None):
@@ -5059,15 +5082,92 @@ def portal_link(path):
     return f"{BASE_URL}{path}" if BASE_URL else path
 
 
+# The Gmail API: a refresh token buys an access token (good for about an
+# hour, kept in memory), which sends the message as base64url "raw" MIME.
+# Nothing here ever puts the client secret or a token in an error message.
+_gmail_http_stub = None          # the self-test answers here instead of Google
+_gmail_access = {"token": None, "until": 0.0}
+GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+
+
+class GmailError(Exception):
+    pass
+
+
+def _gmail_http(url, data, headers):
+    """POST and return (status, parsed JSON or {})."""
+    if _gmail_http_stub is not None:
+        return _gmail_http_stub(url, data, headers)
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=SMTP_TIMEOUT) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read().decode("utf-8") or "{}")
+        except ValueError:
+            return error.code, {}
+
+
+def _gmail_error_text(answer):
+    """Google's own short reason, never the request."""
+    err = answer.get("error") if isinstance(answer, dict) else None
+    if isinstance(err, dict):
+        return str(err.get("status") or err.get("message") or "error")[:120]
+    return str(err or answer.get("error_description") or "error")[:120]
+
+
+def gmail_access_token(force=False):
+    now = time.time()
+    if not force and _gmail_access["token"] and now < _gmail_access["until"] - 60:
+        return _gmail_access["token"]
+    body = urllib.parse.urlencode({
+        "client_id": GMAIL_CLIENT_ID, "client_secret": GMAIL_CLIENT_SECRET,
+        "refresh_token": GMAIL_REFRESH_TOKEN, "grant_type": "refresh_token"}).encode("utf-8")
+    status, answer = _gmail_http(GMAIL_TOKEN_URL, body,
+                                 {"Content-Type": "application/x-www-form-urlencoded"})
+    if status != 200 or not answer.get("access_token"):
+        _gmail_access.update(token=None, until=0.0)
+        raise GmailError(f"Gmail sign-in refused ({status}): {_gmail_error_text(answer)}")
+    _gmail_access.update(token=answer["access_token"],
+                         until=now + float(answer.get("expires_in") or 3600))
+    return _gmail_access["token"]
+
+
+def send_gmail(message):
+    raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+    payload = json.dumps({"raw": raw}).encode("utf-8")
+    for force in (False, True):          # one fresh token if Google says the old one ran out
+        token = gmail_access_token(force=force)
+        status, answer = _gmail_http(GMAIL_SEND_URL, payload, {
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        if status == 200:
+            return answer.get("id")
+        if status != 401:
+            break
+    raise GmailError(f"Gmail refused the message ({status}): {_gmail_error_text(answer)}")
+
+
+def email_from_header():
+    if email_transport() == "gmail":
+        address = GMAIL_FROM or COMPANY["email"]
+        return formataddr((COMPANY["name"], address))
+    return SMTP_FROM
+
+
 def send_email(message_row):
     """Hand one message to the mail server. Raises on failure so the worker
     can count the attempt and try again later."""
     message = EmailMessage()
     message["Subject"] = message_row["subject"]
-    message["From"] = SMTP_FROM
+    message["From"] = email_from_header()
     message["To"] = f"{message_row['to_name']} <{message_row['to_email']}>" if message_row["to_name"] \
         else message_row["to_email"]
     message.set_content(message_row["body"])
+    if email_transport() == "gmail":
+        send_gmail(message)
+        return
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
         if SMTP_STARTTLS:
             server.starttls()
@@ -5440,7 +5540,8 @@ def email_outbox():
         warnings.append("PORTAL_BASE_URL is not set, so links in outgoing email are relative and "
                         "cannot be clicked. Set it to this portal's address.")
     return jsonify({"items": [dict(r) for r in rows], "counts": counts, "configured": email_enabled(),
-                    "host": SMTP_HOST, "from": SMTP_FROM, "base_url": BASE_URL or None,
+                    "host": email_route_label(), "from": email_from_header(),
+                    "base_url": BASE_URL or None,
                     "warnings": warnings})
 
 
@@ -39962,6 +40063,105 @@ def run_selftest():
             smtplib.SMTP = original_smtp
             globals()["SMTP_HOST"] = ""
 
+        # --- email through the Gmail API (Railway Hobby blocks SMTP) -------------
+        gmail_calls = []
+        gmail_plan = {"token_status": 200, "send": [200]}
+        fake_secret, fake_refresh = "selftest-client-secret-xyz", "selftest-refresh-token-xyz"
+
+        def gmail_stub(url, data, headers):
+            gmail_calls.append({"url": url, "data": data, "headers": dict(headers)})
+            if url == GMAIL_TOKEN_URL:
+                if gmail_plan["token_status"] != 200:
+                    return gmail_plan["token_status"], {"error": "invalid_grant"}
+                n = sum(1 for c in gmail_calls if c["url"] == GMAIL_TOKEN_URL)
+                return 200, {"access_token": f"access-{n}", "expires_in": 3599}
+            status = gmail_plan["send"].pop(0) if gmail_plan["send"] else 200
+            if status == 200:
+                return 200, {"id": "msg-1"}
+            return status, {"error": {"code": status, "status": "UNAUTHENTICATED" if status == 401
+                                      else "FAILED_PRECONDITION"}}
+
+        gmail_saved = {k: globals()[k] for k in ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET",
+                                                  "GMAIL_REFRESH_TOKEN", "GMAIL_FROM")}
+        original_smtp = smtplib.SMTP
+
+        def no_smtp(*args, **kwargs):
+            raise AssertionError("SMTP must not be used when the Gmail API is set")
+        try:
+            globals().update(GMAIL_CLIENT_ID="selftest.apps.googleusercontent.com",
+                             GMAIL_CLIENT_SECRET=fake_secret, GMAIL_REFRESH_TOKEN=fake_refresh,
+                             GMAIL_FROM="", _gmail_http_stub=gmail_stub)
+            _gmail_access.update(token=None, until=0.0)
+            globals()["SMTP_HOST"] = "smtp.test.invalid"
+            smtplib.SMTP = no_smtp
+            check("the Gmail API wins over an SMTP host", email_transport() == "gmail", email_transport())
+            globals()["SMTP_HOST"] = ""
+            check("and turns email on by itself", email_enabled(), email_transport())
+
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note one."})
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note two."})
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            conn.close()
+            token_calls = [c for c in gmail_calls if c["url"] == GMAIL_TOKEN_URL]
+            send_calls = [c for c in gmail_calls if c["url"] == GMAIL_SEND_URL]
+            check("queued mail goes out through the Gmail API", sent >= 2 and failed == 0, (sent, failed))
+            check("one sign-in serves several messages", len(token_calls) == 1, len(token_calls))
+            check("the sign-in uses the refresh token",
+                  b"grant_type=refresh_token" in token_calls[0]["data"], token_calls[0]["data"][:80])
+            raws = [base64.urlsafe_b64decode(json.loads(c["data"].decode("utf-8")).get("raw", "") + "==")
+                    .decode("utf-8", "replace") for c in send_calls]
+            raw = next((r for r in raws if "Gmail note one" in r), "")
+            check("the message is sent as raw MIME with the bearer token",
+                  "To:" in raw and all(c["headers"].get("Authorization") == "Bearer access-1"
+                                       for c in send_calls), raws[:1])
+            check("from the shop's name and address",
+                  COMPANY["name"] in raw and COMPANY["email"] in raw, raw[:200])
+
+            # an expired access token: one fresh sign-in, then it goes
+            gmail_calls.clear()
+            gmail_plan["send"] = [401, 200]
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note three."})
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            conn.close()
+            check("a refused access token is renewed once and the mail still goes",
+                  sent == 1 and failed == 0
+                  and sum(1 for c in gmail_calls if c["url"] == GMAIL_TOKEN_URL) == 1, (sent, failed))
+
+            # Google refusing the sign-in: kept, retried, and the error names no secret
+            _gmail_access.update(token=None, until=0.0)
+            gmail_plan["token_status"] = 400
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note four."})
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            row = conn.execute("SELECT * FROM email_outbox ORDER BY id DESC LIMIT 1").fetchone()
+            conn.close()
+            check("a refused Gmail sign-in keeps the message for a retry",
+                  failed == 1 and row["status"] == "queued" and "invalid_grant" in (row["last_error"] or ""),
+                  dict(row))
+            check("and the error never carries the secret or a token",
+                  not any(s in (row["last_error"] or "") for s in (fake_secret, fake_refresh, "access-")),
+                  row["last_error"])
+            gmail_plan["token_status"] = 200
+
+            status, outbox_view = call("GET", "/api/email/outbox", admin_token)
+            check("the outbox page says mail goes through the Gmail API",
+                  status == 200 and outbox_view["host"] == "Gmail API", outbox_view.get("host"))
+            check("and never shows the Gmail keys",
+                  fake_secret not in json.dumps(outbox_view) and fake_refresh not in json.dumps(outbox_view),
+                  "keys found")
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            conn.execute("UPDATE email_outbox SET status = 'sent' WHERE status = 'queued'")
+            conn.commit()
+            conn.close()
+        finally:
+            smtplib.SMTP = original_smtp
+            globals().update(gmail_saved, _gmail_http_stub=None, SMTP_HOST="")
+            _gmail_access.update(token=None, until=0.0)
+        check("with neither set, email is off again", not email_enabled(), email_transport())
+
         # --- paperwork ---------------------------------------------------------------
         voucher = io.BytesIO(b"%PDF-1.4 pretend hotel voucher")
         response = client.post("/api/orders/8/attachments",
@@ -46252,12 +46452,12 @@ if __name__ == "__main__":
                   f"{LOCAL_CURRENCY}/{CATALOGUE_CURRENCY} until an administrator sets one.")
     if opts["email"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         if start_email_worker():
-            print(f"Email: queued and sent through {SMTP_HOST}:{SMTP_PORT} every {EMAIL_INTERVAL_SECONDS:g}s")
+            print(f"Email: queued and sent through {email_route_label()} every {EMAIL_INTERVAL_SECONDS:g}s")
             if not BASE_URL:
                 print("! PORTAL_BASE_URL is not set, so links in outgoing email will be relative "
                       "and unclickable. Set it to this portal's address.")
         else:
-            print("Email: no SMTP host set — notifications stay inside the portal.")
+            print("Email: neither Gmail API nor an SMTP host is set — notifications stay inside the portal.")
     if not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
         if start_cert_watch():
             print(f"Course certificates: checked daily against the exam system; staff are told "

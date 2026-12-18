@@ -47,7 +47,29 @@ Railway จะเห็นไฟล์ `Dockerfile` ในรีโปและ�
 
 ไม่ต้องตั้ง `PORT` (Railway ให้เอง) ไม่ต้องตั้ง `PORTAL_SECRET_KEY` (ระบบสร้างเองเก็บไว้ใน `/data`)
 
-ถ้าจะส่งอีเมล เพิ่ม `PORTAL_SMTP_HOST`, `PORTAL_SMTP_USER`, `PORTAL_SMTP_PASSWORD` ด้วย
+ถ้าจะส่งอีเมล: Railway แผน Free / Trial / Hobby ปิดการส่งออกทาง SMTP จึงให้ส่งผ่าน **Gmail API** (ใช้ HTTPS) แทน
+
+| ชื่อ | ค่า | หมายเหตุ |
+|---|---|---|
+| `PORTAL_GMAIL_CLIENT_ID` | Client ID ของ OAuth client | จาก Google Cloud Console |
+| `PORTAL_GMAIL_CLIENT_SECRET` | Client secret | **ความลับ** พิมพ์ลง Railway เอง ห้ามส่งในแชต ห้ามใส่ใน repo |
+| `PORTAL_GMAIL_REFRESH_TOKEN` | Refresh token (scope `gmail.send`) | **ความลับ** เช่นเดียวกัน |
+| `PORTAL_GMAIL_FROM` | (ไม่บังคับ) อีเมลผู้ส่ง | ต้องเป็นอีเมลหรือ alias ของบัญชี Google นั้น ไม่ตั้ง = ใช้ `PORTAL_COMPANY_EMAIL` |
+
+ครบ 3 ตัวแรกเมื่อไร ระบบส่งผ่าน Gmail API ทันที (หน้า Outbox ของแอดมินจะขึ้นว่า "Gmail API")
+
+**วิธีได้ค่าทั้งสาม (ทำครั้งเดียว ใช้บัญชี Google Workspace ของร้าน):**
+1. https://console.cloud.google.com → สร้างโปรเจกต์ (หรือใช้โปรเจกต์เดิม) → **APIs & Services → Library** → ค้น **Gmail API** → **Enable**
+2. **OAuth consent screen** → User type **Internal** (เฉพาะคนในองค์กร — refresh token จะไม่หมดอายุใน 7 วันแบบโหมด Testing) → ใส่ชื่อแอปและอีเมลติดต่อ → บันทึก
+3. **Credentials → Create credentials → OAuth client ID** → ชนิด **Web application** → Authorized redirect URIs ใส่ `https://developers.google.com/oauthplayground` → สร้าง แล้วคัดลอก Client ID และ Client secret
+4. เปิด https://developers.google.com/oauthplayground → ไอคอนเฟือง (มุมขวาบน) → ติ๊ก **Use your own OAuth credentials** → วาง Client ID / secret
+5. ช่อง scope ทางซ้าย พิมพ์ `https://www.googleapis.com/auth/gmail.send` → **Authorize APIs** → ลงชื่อเข้าด้วยบัญชีที่จะใช้ส่งเมล → อนุญาต
+6. **Exchange authorization code for tokens** → คัดลอก **Refresh token**
+7. Railway → service → **Variables** → ใส่ 3 ค่าข้างบน → Railway จะ deploy ใหม่เอง
+
+ถ้า refresh token ถูกเพิกถอน (เปลี่ยนรหัสผ่าน / ถอนสิทธิ์แอป) ข้อความใน Outbox จะขึ้นว่า Gmail sign-in refused (… invalid_grant) — ทำข้อ 4–7 ใหม่
+
+ยังใช้ SMTP ได้ถ้าย้ายไปแผน Pro: `PORTAL_SMTP_HOST`, `PORTAL_SMTP_USER`, `PORTAL_SMTP_PASSWORD`
 
 ### 4. ตั้งโดเมน
 
