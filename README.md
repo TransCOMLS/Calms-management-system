@@ -1714,7 +1714,8 @@ somewhere. `--no-email` starts the server without the sending worker.
 Letterhead for documents: `PORTAL_COMPANY_NAME`, `PORTAL_COMPANY_ADDRESS`,
 `PORTAL_COMPANY_EMAIL`, `PORTAL_COMPANY_PHONE`, `PORTAL_COMPANY_TAX_ID`,
 `PORTAL_COMPANY_BANK` (bank details printed on quotes and invoices), and
-`PORTAL_QUOTE_VALIDITY_DAYS`. Payments: `PORTAL_PAYMENT_WEBHOOK_SECRET`
+`PORTAL_QUOTE_VALIDITY_DAYS`. The code holds only a placeholder e-mail
+(`office@example.com`), so set `PORTAL_COMPANY_EMAIL` on every server. Payments: `PORTAL_PAYMENT_WEBHOOK_SECRET`
 enables the gateway callback; `PORTAL_LOGIN_ATTEMPTS` and
 `PORTAL_LOGIN_WINDOW` tune sign-in throttling.
 

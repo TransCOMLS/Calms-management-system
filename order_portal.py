@@ -524,6 +524,7 @@ CREATE TABLE IF NOT EXISTS competitions (
     protests_to       TEXT NOT NULL DEFAULT 'referee',
     appeal_window_minutes INTEGER NOT NULL DEFAULT 60,
     appeal_decision_hours REAL NOT NULL DEFAULT 2,
+    exam_course       TEXT,
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
@@ -646,7 +647,14 @@ CREATE TABLE IF NOT EXISTS competition_officials (
     status         TEXT NOT NULL DEFAULT 'appointed',
     notes          TEXT,
     sort_order     INTEGER NOT NULL DEFAULT 0,
-    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    cert_code      TEXT,
+    cert_state     TEXT,
+    cert_course    TEXT,
+    cert_expires   TEXT,
+    cert_name      TEXT,
+    cert_checked_at TEXT,
+    cert_warned    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS transport_runs (
@@ -876,6 +884,7 @@ CREATE TABLE IF NOT EXISTS session_panel (
     needed         INTEGER NOT NULL DEFAULT 1,
     min_grade      TEXT,
     note           TEXT,
+    needs_course   INTEGER NOT NULL DEFAULT 0,
     UNIQUE (competition_id, session_id, function)
 );
 
@@ -2158,7 +2167,7 @@ COMPANY = {
     "name": os.environ.get("PORTAL_COMPANY_NAME") or "TransCOM Language Service",
     "address": os.environ.get("PORTAL_COMPANY_ADDRESS")
     or "87 Moo, Prathai Subdistrict, Prathai District, Nakhon Ratchasima 30180, Thailand",
-    "email": os.environ.get("PORTAL_COMPANY_EMAIL") or "contact@prathaitranslation.com",
+    "email": os.environ.get("PORTAL_COMPANY_EMAIL") or "office@example.com",
     "phone": os.environ.get("PORTAL_COMPANY_PHONE") or "(+66) 80 629 7450",
     "tax_id": os.environ.get("PORTAL_COMPANY_TAX_ID") or "",
     "bank": os.environ.get("PORTAL_COMPANY_BANK") or "",
@@ -27078,7 +27087,7 @@ TRANSLATIONS = {
         "Certificate number": "เลขใบประกาศ",
         "Certificate state": "สถานะใบประกาศ",
         "Valid": "ใช้ได้",
-        "Expired": "หมดอายุ",
+        "Expired": "หมดอายุแล้ว",
         "Revoked": "ถูกยกเลิก",
         "Number not found": "ไม่พบเลขนี้",
         "Not checked yet": "ยังไม่ได้ตรวจ",
@@ -44261,9 +44270,13 @@ def run_selftest():
                   response.status_code == 200 and "ชื่อ-นามสกุล / Full name" in first_sheet
                   and "อีเมล / E-mail" in first_sheet and "jos.one@example.org" in first_sheet,
                   first_sheet[:300])
+            _, panel_now = call("GET", f"/api/competitions/{comp_id}/officials", staff_token)
+            no_mail = [o for o in panel_now["items"]
+                       if o["status"] != "withdrawn" and not o.get("email")]
             check("with anybody who has no e-mail on a second sheet, not in front of the exam system",
-                  len(names) == 2 and "Benjarat" not in first_sheet
-                  and response.headers.get("X-Without-Email") == str(len(appointed) - 1),
+                  len(names) == 2 and len(no_mail) > 0
+                  and all(o["full_name"] not in first_sheet for o in no_mail)
+                  and response.headers.get("X-Without-Email") == str(len(no_mail)),
                   (names, response.headers.get("X-Without-Email")))
             status, _ = call("GET", f"/api/competitions/{comp_id}/officials/exam-export",
                              biz_admin_token)
