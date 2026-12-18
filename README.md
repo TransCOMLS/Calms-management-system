@@ -680,6 +680,36 @@ dozen sessions. That rota was being worked out on paper the night before.
   page of what is still vacant and a page of how many sessions each official
   has been given.
 
+#### Course certificates from the exam system
+
+Officials sit their course in TransCOM's exam system (the Learning Platform)
+and get a certificate number such as `ABCD-EFGH-JKMN`. The Schedule tab has a
+card, "Officials & course certificates", that links the two:
+
+- **Download the invite list for the exam system**: an `.xlsx` of the panel
+  with the headings the exam system's people tab reads (No., full name,
+  e-mail, organisation). Officials without an e-mail are put on a second
+  sheet. They are not invited, because the exam system sends codes by e-mail.
+- **Keep each official's certificate number**, typed on the card or brought in
+  with the officials list (columns "Certificate no." / "Cert code"; a pasted
+  `?verify=` link works too). Each number is checked with the exam system's
+  public `verifyCert`, which gives the state (valid / expired / revoked / not
+  found), the course and the expiry date.
+- **A position can ask for the course** (the "Course certificate" tick in the
+  panel editor). An official on that position is flagged if they have no
+  certificate, or if it is revoked, not found, or runs out before the meet
+  ends. They are also flagged if it is for a different course from the one the
+  meet asks for. "Course this meet asks for" is matched as words in the
+  course or exam name; leave it empty to accept any valid certificate.
+- **A daily check** runs while a meet is under way or starts within
+  `PORTAL_COURSE_WARN_DAYS` days (default 30). It re-checks the numbers and
+  tells staff once about each problem, in the portal and by e-mail.
+
+Set `PORTAL_EXAM_API` to the exam system's Web App `/exec` address to switch
+the checks on (`PORTAL_EXAM_API_TIMEOUT`, default 15 seconds). Without it the
+numbers are kept but not checked, and the invite list still downloads. Only
+the certificate number is sent, never a name or an e-mail.
+
 ### Training pools
 
 > *"FCI-01B  Training Facility  Pool (Swimming) — Assumption University  330 USD/Day
@@ -1674,8 +1704,19 @@ says which rate produced it and when.
 | `PORTAL_FX_TIMEOUT` | `6` | Seconds to wait on the rate source |
 | `PORTAL_USD_THB` | `36.0` | Last-resort rate when there is no live or cached one |
 
-Email (all optional — without `PORTAL_SMTP_HOST` nothing is queued and the
-portal stays in-app only): `PORTAL_SMTP_HOST`, `PORTAL_SMTP_PORT` (587),
+Email (all optional — with neither the Gmail API nor `PORTAL_SMTP_HOST` set
+nothing is queued and the portal stays in-app only).
+
+Through the Gmail API, over HTTPS — use this on Railway, whose Free, Trial and
+Hobby plans block outgoing SMTP: `PORTAL_GMAIL_CLIENT_ID`,
+`PORTAL_GMAIL_CLIENT_SECRET` and `PORTAL_GMAIL_REFRESH_TOKEN` (an OAuth client of
+your own with the `gmail.send` scope), and optionally `PORTAL_GMAIL_FROM` (an
+address or alias of that Google account; `PORTAL_COMPANY_EMAIL` otherwise).
+When all three are set the Gmail API is used even if an SMTP host is also set.
+The access token is kept in memory and renewed when Google refuses it; errors
+in the outbox show Google's short reason, never a key or token.
+
+Through an SMTP server: `PORTAL_SMTP_HOST`, `PORTAL_SMTP_PORT` (587),
 `PORTAL_SMTP_USER`, `PORTAL_SMTP_PASSWORD`, `PORTAL_SMTP_FROM`,
 `PORTAL_SMTP_TLS` (STARTTLS, on by default), `PORTAL_EMAIL_INTERVAL`,
 `PORTAL_EMAIL_ATTEMPTS`, and `PORTAL_BASE_URL` so links in emails point
@@ -1684,7 +1725,8 @@ somewhere. `--no-email` starts the server without the sending worker.
 Letterhead for documents: `PORTAL_COMPANY_NAME`, `PORTAL_COMPANY_ADDRESS`,
 `PORTAL_COMPANY_EMAIL`, `PORTAL_COMPANY_PHONE`, `PORTAL_COMPANY_TAX_ID`,
 `PORTAL_COMPANY_BANK` (bank details printed on quotes and invoices), and
-`PORTAL_QUOTE_VALIDITY_DAYS`. Payments: `PORTAL_PAYMENT_WEBHOOK_SECRET`
+`PORTAL_QUOTE_VALIDITY_DAYS`. The code holds only a placeholder e-mail
+(`office@example.com`), so set `PORTAL_COMPANY_EMAIL` on every server. Payments: `PORTAL_PAYMENT_WEBHOOK_SECRET`
 enables the gateway callback; `PORTAL_LOGIN_ATTEMPTS` and
 `PORTAL_LOGIN_WINDOW` tune sign-in throttling.
 

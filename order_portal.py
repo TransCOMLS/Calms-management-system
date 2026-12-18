@@ -64,11 +64,13 @@ import threading
 import time
 import unicodedata
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ElementTree
 import zipfile
 from collections import Counter
 from email.message import EmailMessage
+from email.utils import formataddr
 from datetime import date, datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -524,6 +526,7 @@ CREATE TABLE IF NOT EXISTS competitions (
     protests_to       TEXT NOT NULL DEFAULT 'referee',
     appeal_window_minutes INTEGER NOT NULL DEFAULT 60,
     appeal_decision_hours REAL NOT NULL DEFAULT 2,
+    exam_course       TEXT,
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
@@ -646,7 +649,14 @@ CREATE TABLE IF NOT EXISTS competition_officials (
     status         TEXT NOT NULL DEFAULT 'appointed',
     notes          TEXT,
     sort_order     INTEGER NOT NULL DEFAULT 0,
-    created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+    cert_code      TEXT,
+    cert_state     TEXT,
+    cert_course    TEXT,
+    cert_expires   TEXT,
+    cert_name      TEXT,
+    cert_checked_at TEXT,
+    cert_warned    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS transport_runs (
@@ -876,6 +886,7 @@ CREATE TABLE IF NOT EXISTS session_panel (
     needed         INTEGER NOT NULL DEFAULT 1,
     min_grade      TEXT,
     note           TEXT,
+    needs_course   INTEGER NOT NULL DEFAULT 0,
     UNIQUE (competition_id, session_id, function)
 );
 
@@ -1915,6 +1926,7 @@ COLUMN_ADDITIONS = {
         ("protests_to", "TEXT NOT NULL DEFAULT 'referee'"),
         ("appeal_window_minutes", "INTEGER NOT NULL DEFAULT 60"),
         ("appeal_decision_hours", "REAL NOT NULL DEFAULT 2"),
+        ("exam_course", "TEXT"),
     ],
     "withdrawals": [
         ("reinstate_entries", "TEXT"),
@@ -2020,6 +2032,20 @@ COLUMN_ADDITIONS = {
         ("federation_role", "TEXT"),
         ("accreditation_no", "TEXT"),
     ],
+    # Course certificates from the exam system: the number, and the last
+    # answer the exam system gave for it (kept so a page never waits on it).
+    "competition_officials": [
+        ("cert_code", "TEXT"),
+        ("cert_state", "TEXT"),
+        ("cert_course", "TEXT"),
+        ("cert_expires", "TEXT"),
+        ("cert_name", "TEXT"),
+        ("cert_checked_at", "TEXT"),
+        ("cert_warned", "TEXT"),
+    ],
+    "session_panel": [
+        ("needs_course", "INTEGER NOT NULL DEFAULT 0"),
+    ],
 }
 
 
@@ -2115,9 +2141,23 @@ SMTP_PASSWORD = os.environ.get("PORTAL_SMTP_PASSWORD") or ""
 SMTP_FROM = os.environ.get("PORTAL_SMTP_FROM") or "no-reply@localhost"
 SMTP_STARTTLS = (os.environ.get("PORTAL_SMTP_TLS") or "1") not in ("0", "false", "no")
 SMTP_TIMEOUT = float(os.environ.get("PORTAL_SMTP_TIMEOUT") or 10)
+# Or the Gmail API over HTTPS, for hosts that block outgoing SMTP (Railway
+# below the Pro plan). An OAuth client and a refresh token for the account
+# that sends; when all three are set they win over SMTP.
+GMAIL_CLIENT_ID = os.environ.get("PORTAL_GMAIL_CLIENT_ID") or ""
+GMAIL_CLIENT_SECRET = os.environ.get("PORTAL_GMAIL_CLIENT_SECRET") or ""
+GMAIL_REFRESH_TOKEN = os.environ.get("PORTAL_GMAIL_REFRESH_TOKEN") or ""
+GMAIL_FROM = os.environ.get("PORTAL_GMAIL_FROM") or ""
 EMAIL_MAX_ATTEMPTS = int(os.environ.get("PORTAL_EMAIL_ATTEMPTS") or 5)
 EMAIL_INTERVAL_SECONDS = float(os.environ.get("PORTAL_EMAIL_INTERVAL") or 60)
 BASE_URL = (os.environ.get("PORTAL_BASE_URL") or "").rstrip("/")
+
+# The exam system (Learning Platform, Google Apps Script). Its public
+# verifyCert action says whether an official's course certificate is valid.
+# Empty = no checks; the certificate number is still kept.
+EXAM_API_URL = (os.environ.get("PORTAL_EXAM_API") or "").strip()
+EXAM_API_TIMEOUT = float(os.environ.get("PORTAL_EXAM_API_TIMEOUT") or 15)
+COURSE_WARN_DAYS = int(os.environ.get("PORTAL_COURSE_WARN_DAYS") or 30)
 
 # Letterhead for quotes, invoices and receipts. Defaults come from the
 # published price list; override any of them with the environment.
@@ -2136,7 +2176,7 @@ COMPANY = {
     "name": os.environ.get("PORTAL_COMPANY_NAME") or "TransCOM Language Service",
     "address": os.environ.get("PORTAL_COMPANY_ADDRESS")
     or "87 Moo, Prathai Subdistrict, Prathai District, Nakhon Ratchasima 30180, Thailand",
-    "email": os.environ.get("PORTAL_COMPANY_EMAIL") or "contact@prathaitranslation.com",
+    "email": os.environ.get("PORTAL_COMPANY_EMAIL") or "office@example.com",
     "phone": os.environ.get("PORTAL_COMPANY_PHONE") or "(+66) 80 629 7450",
     "tax_id": os.environ.get("PORTAL_COMPANY_TAX_ID") or "",
     "bank": os.environ.get("PORTAL_COMPANY_BANK") or "",
@@ -5010,8 +5050,22 @@ def notify(conn, user_ids, kind, body, order_id=None, exclude=None, email=None):
 # so a slow or broken mail server never slows a page down or loses a message.
 # --------------------------------------------------------------------------
 
+def email_transport():
+    """'gmail', 'smtp' or '' (no mail goes out)."""
+    if GMAIL_CLIENT_ID and GMAIL_CLIENT_SECRET and GMAIL_REFRESH_TOKEN:
+        return "gmail"
+    return "smtp" if SMTP_HOST else ""
+
+
 def email_enabled():
-    return bool(SMTP_HOST)
+    return bool(email_transport())
+
+
+def email_route_label():
+    """How mail leaves, for the outbox page and the start-up line."""
+    if email_transport() == "gmail":
+        return "Gmail API"
+    return f"{SMTP_HOST}:{SMTP_PORT}" if SMTP_HOST else ""
 
 
 def queue_email(conn, to_email, subject, body, to_name=None, order_id=None, kind=None):
@@ -5028,15 +5082,92 @@ def portal_link(path):
     return f"{BASE_URL}{path}" if BASE_URL else path
 
 
+# The Gmail API: a refresh token buys an access token (good for about an
+# hour, kept in memory), which sends the message as base64url "raw" MIME.
+# Nothing here ever puts the client secret or a token in an error message.
+_gmail_http_stub = None          # the self-test answers here instead of Google
+_gmail_access = {"token": None, "until": 0.0}
+GMAIL_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GMAIL_SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+
+
+class GmailError(Exception):
+    pass
+
+
+def _gmail_http(url, data, headers):
+    """POST and return (status, parsed JSON or {})."""
+    if _gmail_http_stub is not None:
+        return _gmail_http_stub(url, data, headers)
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=SMTP_TIMEOUT) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read().decode("utf-8") or "{}")
+        except ValueError:
+            return error.code, {}
+
+
+def _gmail_error_text(answer):
+    """Google's own short reason, never the request."""
+    err = answer.get("error") if isinstance(answer, dict) else None
+    if isinstance(err, dict):
+        return str(err.get("status") or err.get("message") or "error")[:120]
+    return str(err or answer.get("error_description") or "error")[:120]
+
+
+def gmail_access_token(force=False):
+    now = time.time()
+    if not force and _gmail_access["token"] and now < _gmail_access["until"] - 60:
+        return _gmail_access["token"]
+    body = urllib.parse.urlencode({
+        "client_id": GMAIL_CLIENT_ID, "client_secret": GMAIL_CLIENT_SECRET,
+        "refresh_token": GMAIL_REFRESH_TOKEN, "grant_type": "refresh_token"}).encode("utf-8")
+    status, answer = _gmail_http(GMAIL_TOKEN_URL, body,
+                                 {"Content-Type": "application/x-www-form-urlencoded"})
+    if status != 200 or not answer.get("access_token"):
+        _gmail_access.update(token=None, until=0.0)
+        raise GmailError(f"Gmail sign-in refused ({status}): {_gmail_error_text(answer)}")
+    _gmail_access.update(token=answer["access_token"],
+                         until=now + float(answer.get("expires_in") or 3600))
+    return _gmail_access["token"]
+
+
+def send_gmail(message):
+    raw = base64.urlsafe_b64encode(message.as_bytes()).decode("ascii")
+    payload = json.dumps({"raw": raw}).encode("utf-8")
+    for force in (False, True):          # one fresh token if Google says the old one ran out
+        token = gmail_access_token(force=force)
+        status, answer = _gmail_http(GMAIL_SEND_URL, payload, {
+            "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        if status == 200:
+            return answer.get("id")
+        if status != 401:
+            break
+    raise GmailError(f"Gmail refused the message ({status}): {_gmail_error_text(answer)}")
+
+
+def email_from_header():
+    if email_transport() == "gmail":
+        address = GMAIL_FROM or COMPANY["email"]
+        return formataddr((COMPANY["name"], address))
+    return SMTP_FROM
+
+
 def send_email(message_row):
     """Hand one message to the mail server. Raises on failure so the worker
     can count the attempt and try again later."""
     message = EmailMessage()
     message["Subject"] = message_row["subject"]
-    message["From"] = SMTP_FROM
+    message["From"] = email_from_header()
     message["To"] = f"{message_row['to_name']} <{message_row['to_email']}>" if message_row["to_name"] \
         else message_row["to_email"]
     message.set_content(message_row["body"])
+    if email_transport() == "gmail":
+        send_gmail(message)
+        return
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=SMTP_TIMEOUT) as server:
         if SMTP_STARTTLS:
             server.starttls()
@@ -5409,7 +5540,8 @@ def email_outbox():
         warnings.append("PORTAL_BASE_URL is not set, so links in outgoing email are relative and "
                         "cannot be clicked. Set it to this portal's address.")
     return jsonify({"items": [dict(r) for r in rows], "counts": counts, "configured": email_enabled(),
-                    "host": SMTP_HOST, "from": SMTP_FROM, "base_url": BASE_URL or None,
+                    "host": email_route_label(), "from": email_from_header(),
+                    "base_url": BASE_URL or None,
                     "warnings": warnings})
 
 
@@ -12743,6 +12875,7 @@ def session_panel(conn, competition, session):
         return default_panel(competition, discipline, lanes)
     wanted = [{"function": row["function"], "needed": row["needed"],
                "min_grade": row["min_grade"], "note": row["note"],
+               "needs_course": bool(row["needs_course"]),
                "scales_with_lanes": False, "set_here": True} for row in rows]
     return sorted(wanted,
                   key=lambda p: list(OFFICIAL_FUNCTIONS).index(p["function"])
@@ -12775,7 +12908,8 @@ def sessions_overlap(one, other):
 def duty_roster(conn, competition, session):
     """One session's sheet: every position, who is on it, and what is missing."""
     duties = conn.execute(
-        """SELECT d.*, o.full_name, o.country, o.grade, o.licence_expiry, o.function AS appointed_as
+        """SELECT d.*, o.full_name, o.country, o.grade, o.licence_expiry, o.function AS appointed_as,
+                  o.cert_code, o.cert_state, o.cert_expires, o.cert_course
            FROM session_duties d LEFT JOIN competition_officials o ON o.id = d.official_id
            WHERE d.session_id = ? ORDER BY d.function, d.position""", (session["id"],)).fetchall()
     by_function = {}
@@ -12796,6 +12930,8 @@ def duty_roster(conn, competition, session):
                                   or position_name(want["function"], index, want["needed"]),
                 "min_grade": want["min_grade"],
                 "min_grade_label": OFFICIAL_GRADES.get(want["min_grade"] or "", want["min_grade"]),
+                "needs_course": bool(want.get("needs_course")),
+                "course_ok": None, "course_note": None,
             }
             if duty:
                 entry.update({
@@ -12811,6 +12947,11 @@ def duty_roster(conn, competition, session):
                 if not entry["licence_ok"]:
                     problems.append(f"{duty['full_name']} is on {entry['function_label']}, which "
                                     f"asks for {entry['min_grade_label']}")
+                if entry["needs_course"] and duty["official_id"]:
+                    entry["course_ok"], entry["course_note"] = course_status(duty, competition)
+                    if entry["course_ok"] is not True:
+                        problems.append(f"{duty['full_name']} is on {entry['function_label']}, "
+                                        f"which asks for the course: {entry['course_note']}")
             else:
                 # The same keys either way, so a sheet or a screen never has to
                 # ask whether a position is filled before it can read it.
@@ -12928,12 +13069,12 @@ def set_meet_panel(competition_id):
         """DELETE FROM session_panel WHERE competition_id = ? AND session_id IS NULL
            AND (discipline IS ? OR discipline = ?)""", (competition_id, discipline, discipline))
     for item in wanted:
-        function, needed, grade, note = read_panel_row(item)
+        function, needed, grade, note, course = read_panel_row(item)
         if needed:
             conn.execute(
                 """INSERT INTO session_panel (competition_id, session_id, discipline, function,
-                       needed, min_grade, note) VALUES (?,NULL,?,?,?,?,?)""",
-                (competition_id, discipline, function, needed, grade, note))
+                       needed, min_grade, note, needs_course) VALUES (?,NULL,?,?,?,?,?,?)""",
+                (competition_id, discipline, function, needed, grade, note, course))
     audit(conn, "duty.meet_panel", "competition", competition_id,
           f"{discipline or 'every sport'}: {len(wanted)} position(s)")
     conn.commit()
@@ -12972,7 +13113,8 @@ def read_panel_row(item):
     grade = (clean_text(item.get("min_grade"), max_length=12) or "").upper() or None
     if grade and grade not in OFFICIAL_GRADES:
         raise ApiError(f"A licence grade is one of: {', '.join(OFFICIAL_GRADES)}")
-    return function, needed, grade, clean_text(item.get("note"), max_length=200) or None
+    return (function, needed, grade, clean_text(item.get("note"), max_length=200) or None,
+            1 if item.get("needs_course") else 0)
 
 
 @app.put("/api/competitions/<int:competition_id>/sessions/<int:session_id>/panel")
@@ -12990,12 +13132,13 @@ def set_session_panel(competition_id, session_id):
     conn.execute("DELETE FROM session_panel WHERE competition_id = ? AND session_id = ?",
                  (competition_id, session_id))
     for item in wanted:
-        function, needed, grade, note = read_panel_row(item)
+        function, needed, grade, note, course = read_panel_row(item)
         if needed:
             conn.execute(
                 """INSERT INTO session_panel (competition_id, session_id, discipline, function,
-                       needed, min_grade, note) VALUES (?,?,?,?,?,?,?)""",
-                (competition_id, session_id, session["discipline"], function, needed, grade, note))
+                       needed, min_grade, note, needs_course) VALUES (?,?,?,?,?,?,?,?)""",
+                (competition_id, session_id, session["discipline"], function, needed, grade, note,
+                 course))
     audit(conn, "duty.panel", "competition", competition_id,
           f"{session['name'] or session['session_date']}: {len(wanted)} position(s)")
     conn.commit()
@@ -17797,6 +17940,9 @@ def official_to_json(row):
         "nominated_by": row["nominated_by"],
         "status": row["status"], "notes": row["notes"],
         "licence_current": licence_is_current(row),
+        "cert_code": row["cert_code"], "cert_state": row["cert_state"],
+        "cert_course": row["cert_course"], "cert_expires": row["cert_expires"],
+        "cert_name": row["cert_name"], "cert_checked_at": row["cert_checked_at"],
     }
 
 
@@ -17875,6 +18021,8 @@ def clean_official(data, existing=None):
         "nominated_by": text("nominated_by", "Nominated by", 120),
         "status": (text("status", "Status", 20) or "appointed"),
         "notes": text("notes", "Notes", 400),
+        "cert_code": (clean_cert_code(data.get("cert_code"))
+                      if "cert_code" in data or existing is None else existing["cert_code"]),
     }
 
 
@@ -17897,6 +18045,8 @@ def add_official(competition_id):
           f"{fields['function']} {fields['full_name']}")
     conn.commit()
     row = conn.execute("SELECT * FROM competition_officials WHERE id = ?", (cur.lastrowid,)).fetchone()
+    if row["cert_code"]:
+        row = check_official_cert(conn, row)
     return jsonify(official_to_json(row)), 201
 
 
@@ -17910,6 +18060,9 @@ OFFICIAL_COLUMNS = {
     "country": ["country", "nation", "federation", "noc"],
     "licence_no": ["licence no", "license no", "licence number", "license number", "id"],
     "notes": ["note", "notes", "remark", "remarks"],
+    "email": ["email", "e mail", "mail"],
+    "cert_code": ["certificate", "certificate no", "certificate number", "course certificate",
+                  "cert", "cert no", "cert code"],
 }
 _OFFICIAL_LOOKUP = {}
 
@@ -17967,6 +18120,8 @@ def parse_officials_table(text):
             "grade": match_grade(cell(row, "grade")),
             "licence_no": cell(row, "licence_no") or None,
             "notes": cell(row, "notes") or cell(row, "function") or None,
+            "email": cell(row, "email") or None,
+            "cert_code": cell(row, "cert_code") or None,
         })
     return rows, warnings
 
@@ -17992,6 +18147,12 @@ def import_officials(competition_id):
         (competition_id,)).fetchone()["n"]
     added = 0
     for row in rows:
+        try:
+            clean_cert_code(row.get("cert_code"))
+        except ApiError:
+            warnings.append(f"{row['full_name']}: \"{row['cert_code']}\" is not a course "
+                            "certificate number — left out")
+            row = {**row, "cert_code": None}
         fields = clean_official({**row, "discipline": discipline})
         order += 1
         columns = ", ".join(["competition_id", "sort_order"] + list(fields))
@@ -18001,6 +18162,10 @@ def import_officials(competition_id):
         added += 1
     audit(conn, "competition.officials_import", "competition", competition_id, f"{added} appointed")
     conn.commit()
+    for row in conn.execute(
+            """SELECT * FROM competition_officials WHERE competition_id = ? AND cert_code IS NOT NULL
+               AND cert_checked_at IS NULL""", (competition_id,)).fetchall():
+        check_official_cert(conn, row)
     return jsonify({"added": added, "warnings": warnings,
                     "items": [official_to_json(r) for r in conn.execute(
                         "SELECT * FROM competition_officials WHERE competition_id = ? ORDER BY sort_order",
@@ -18056,12 +18221,18 @@ def update_official(official_id):
     if not row:
         raise NotFound("Official not found")
     fields = clean_official(body(), row)
+    if fields["cert_code"] != row["cert_code"]:
+        # A new number is a new certificate: what was known about the old one goes.
+        fields.update({"cert_state": None, "cert_course": None, "cert_expires": None,
+                       "cert_name": None, "cert_checked_at": None, "cert_warned": None})
     conn.execute(f"UPDATE competition_officials SET {', '.join(f'{k} = ?' for k in fields)} WHERE id = ?",
                  [*fields.values(), official_id])
     audit(conn, "official.update", "official", official_id, fields["full_name"])
     conn.commit()
-    return jsonify(official_to_json(
-        conn.execute("SELECT * FROM competition_officials WHERE id = ?", (official_id,)).fetchone()))
+    row = conn.execute("SELECT * FROM competition_officials WHERE id = ?", (official_id,)).fetchone()
+    if row["cert_code"] and not row["cert_checked_at"]:
+        row = check_official_cert(conn, row)
+    return jsonify(official_to_json(row))
 
 
 @app.delete("/api/officials/<int:official_id>")
@@ -18128,6 +18299,300 @@ def accredit_officials(competition_id):
     audit(conn, "competition.officials_accredit", "competition", competition_id, f"{created} record(s)")
     conn.commit()
     return jsonify({"created": created, "order_id": order_id}), 201
+
+
+# --------------------------------------------------------------------------
+# Course certificates — the link to the exam system
+#
+# Officials sit a course in the exam system (Learning Platform) and get a
+# Certificate of Achievement with a 12-character number. This portal keeps
+# the number, asks the exam system's public verifyCert action what it says
+# (valid / expired / revoked), and keeps that answer, so a page never waits
+# on another system. A position can ask for the course; the duty sheet then
+# flags anybody without a good certificate — flagged, never refused, like a
+# licence grade. Nothing is sent to the exam system but the number.
+# --------------------------------------------------------------------------
+
+CERT_ALPHABET = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+_exam_cert_stub = None        # the self-test answers for the exam system
+_exam_retry_after = 0.0       # a dead exam system must not slow an import down
+
+
+def clean_cert_code(value):
+    """'abcd efgh jkmn', a pasted check link or 'ABCD-EFGH-JKMN' → 'ABCD-EFGH-JKMN'."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    link = re.search(r"verify=([A-Za-z0-9\- ]+)", text)
+    if link:
+        text = link.group(1)
+    text = re.sub(r"[\s\-]+", "", text).upper()
+    if len(text) != 12 or any(c not in CERT_ALPHABET for c in text):
+        raise ApiError("A course certificate number is 12 letters and digits, e.g. ABCD-EFGH-JKMN")
+    return "-".join(text[i:i + 4] for i in (0, 4, 8))
+
+
+def exam_cert_lookup(code):
+    """What the exam system says about one certificate.
+
+    The answer's data (state, course, expiry …), {"state": "not_found"}, or
+    None when it could not be asked — no address set, no network, busy. Never
+    raises: a check that could not run leaves the last answer standing.
+    """
+    global _exam_retry_after
+    if _exam_cert_stub is not None:
+        return _exam_cert_stub(code)
+    if not EXAM_API_URL or time.monotonic() < _exam_retry_after:
+        return None
+    try:
+        request_obj = urllib.request.Request(
+            EXAM_API_URL,
+            data=json.dumps({"action": "verifyCert", "payload": {"code": code}}).encode("utf-8"),
+            headers={"Content-Type": "text/plain;charset=utf-8", "User-Agent": "calms/1.0"})
+        # Apps Script answers a POST with a redirect; urllib follows it as a GET.
+        with urllib.request.urlopen(request_obj, timeout=EXAM_API_TIMEOUT) as response:
+            answer = json.loads(response.read().decode("utf-8"))
+    except Exception:
+        _exam_retry_after = time.monotonic() + 60
+        return None
+    if answer.get("ok") and isinstance(answer.get("data"), dict):
+        return answer["data"]
+    if answer.get("error") == "not_found":
+        return {"state": "not_found"}
+    return None
+
+
+def cert_day(ms):
+    """The exam system's expiry (milliseconds) as a Thai calendar day."""
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000,
+                                      timezone(timedelta(hours=7))).date().isoformat()
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def check_official_cert(conn, row):
+    """Ask the exam system about one official's certificate and keep the answer."""
+    answer = exam_cert_lookup(row["cert_code"])
+    if answer is None:
+        return row
+    courses = " / ".join(x for x in (answer.get("courseTh"), answer.get("courseEn")) if x)
+    exams = " / ".join(x for x in (answer.get("examTh"), answer.get("examEn")) if x)
+    conn.execute(
+        """UPDATE competition_officials SET cert_state = ?, cert_course = ?, cert_expires = ?,
+               cert_name = ?, cert_checked_at = datetime('now') WHERE id = ?""",
+        (str(answer.get("state") or "not_found")[:20],
+         (" — ".join(x for x in (courses, exams) if x) or None),
+         cert_day(answer.get("expiresAt")) if answer.get("expiresAt") else None,
+         (answer.get("name") or None) if not answer.get("nameRemoved") else None,
+         row["id"]))
+    conn.commit()
+    return conn.execute("SELECT * FROM competition_officials WHERE id = ?", (row["id"],)).fetchone()
+
+
+def course_matches(cert_course, wanted):
+    """The meet's course setting is found in the certificate's course or exam name."""
+    have = normalise_key(cert_course)
+    return all(word in have for word in normalise_key(wanted).split()) if have else False
+
+
+def course_status(row, competition):
+    """(ok, why) for an official on a position that asks for the course.
+
+    ok is None when nothing is known yet (never checked, exam system not set).
+    """
+    if not row["cert_code"]:
+        return False, "no course certificate"
+    state = row["cert_state"]
+    if not state:
+        return None, "course certificate not checked yet"
+    if state == "not_found":
+        return False, "course certificate number not found"
+    if state == "revoked":
+        return False, "course certificate revoked"
+    if state == "expired":
+        return False, "course certificate expired"
+    if state != "valid":
+        return None, "course certificate not checked yet"
+    last_day = str(competition["end_date"] or competition["start_date"] or "")[:10]
+    if row["cert_expires"] and last_day and row["cert_expires"] < last_day:
+        return False, f"course certificate expires {row['cert_expires']}, before the meet ends"
+    wanted = (competition["exam_course"] or "").strip()
+    if wanted and not course_matches(row["cert_course"], wanted):
+        return False, "course certificate is for another course"
+    return True, None
+
+
+@app.get("/api/competitions/<int:competition_id>/officials/exam-export")
+@require_auth
+@require_role(*STAFF_ROLES)
+def export_officials_for_exam(competition_id):
+    """The panel as an invite list for the exam system.
+
+    Sheet 1 is in the shape its people tab reads (name, e-mail, organisation);
+    it reads only the first sheet, so anybody with no e-mail goes on sheet 2
+    for staff to complete rather than in front of the exam system.
+    """
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    rows = conn.execute(
+        """SELECT * FROM competition_officials WHERE competition_id = ? AND status != 'withdrawn'
+           ORDER BY discipline, sort_order, family_name, full_name""", (competition_id,)).fetchall()
+    headers = ["ลำดับ / No.", "ชื่อ-นามสกุล / Full name", "อีเมล / E-mail",
+               "หน่วยงาน / Organisation", "Discipline", "Function", "Grade"]
+    def line(number, row):
+        return [number, row["full_name"], row["email"] or "",
+                row["nominated_by"] or row["country"] or "",
+                DISCIPLINES.get(row["discipline"] or "", {}).get("label", row["discipline"] or ""),
+                OFFICIAL_FUNCTIONS.get(row["function"], row["function"]),
+                OFFICIAL_GRADES.get(row["grade"] or "", row["grade"] or "")]
+    with_mail = [r for r in rows if r["email"]]
+    without = [r for r in rows if not r["email"]]
+    sheets = [("Exam invites", headers, [line(i, r) for i, r in enumerate(with_mail, start=1)])]
+    if without:
+        sheets.append(("No e-mail", headers, [line(i, r) for i, r in enumerate(without, start=1)]))
+    audit(conn, "competition.officials_exam_export", "competition", competition_id,
+          f"{len(with_mail)} with e-mail, {len(without)} without")
+    conn.commit()
+    name = re.sub(r"[^A-Za-z0-9]+", "-", competition["short_name"] or competition["name"] or "meet")
+    return Response(xlsx_bytes(sheets),
+                    mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition":
+                             f'attachment; filename="exam-invites-{name.strip("-")[:40]}.xlsx"',
+                             "X-Without-Email": str(len(without))})
+
+
+@app.post("/api/competitions/<int:competition_id>/officials/check-certs")
+@require_auth
+@require_role(*STAFF_ROLES)
+def check_officials_certs(competition_id):
+    """Ask the exam system again about every certificate on this panel."""
+    conn = db()
+    load_competition(conn, competition_id)
+    if not EXAM_API_URL and _exam_cert_stub is None:
+        raise ApiError("The exam system address is not set (PORTAL_EXAM_API), so certificates "
+                       "cannot be checked")
+    rows = conn.execute(
+        """SELECT * FROM competition_officials WHERE competition_id = ? AND cert_code IS NOT NULL
+           AND status != 'withdrawn'""", (competition_id,)).fetchall()
+    checked = failed = 0
+    for row in rows:
+        if check_official_cert(conn, row) is not row:   # the same row back = no answer
+            checked += 1
+        else:
+            failed += 1
+    audit(conn, "competition.officials_check_certs", "competition", competition_id,
+          f"{checked} checked, {failed} not answered")
+    conn.commit()
+    return jsonify({"checked": checked, "failed": failed, "items": [
+        official_to_json(r) for r in conn.execute(
+            "SELECT * FROM competition_officials WHERE competition_id = ? ORDER BY sort_order",
+            (competition_id,))]})
+
+
+@app.put("/api/competitions/<int:competition_id>/exam-course")
+@require_auth
+@require_role(*STAFF_ROLES)
+def set_exam_course(competition_id):
+    """Which course a position that asks for one means here; empty = any valid certificate."""
+    conn = db()
+    load_competition(conn, competition_id)
+    course = clean_text(body().get("exam_course"), "Course", max_length=160) or None
+    conn.execute("UPDATE competitions SET exam_course = ? WHERE id = ?", (course, competition_id))
+    conn.execute("UPDATE competition_officials SET cert_warned = NULL WHERE competition_id = ?",
+                 (competition_id,))
+    audit(conn, "competition.exam_course", "competition", competition_id, course or "any course")
+    conn.commit()
+    return jsonify({"exam_course": course, "exam_api": bool(EXAM_API_URL),
+                    "warn_days": COURSE_WARN_DAYS})
+
+
+@app.get("/api/competitions/<int:competition_id>/exam-course")
+@require_auth
+@require_role(*STAFF_ROLES)
+def get_exam_course(competition_id):
+    conn = db()
+    competition = load_competition(conn, competition_id)
+    return jsonify({"exam_course": competition["exam_course"], "exam_api": bool(EXAM_API_URL),
+                    "warn_days": COURSE_WARN_DAYS})
+
+
+def cert_watch_run(conn, today=None):
+    """Re-check the certificates of meets starting soon and tell staff what went wrong.
+
+    A meet counts once it is within COURSE_WARN_DAYS of its first day and until
+    its last. Each official is warned about once per problem (cert_warned), so
+    a daily run does not repeat itself. Returns the warnings it raised.
+    """
+    today = today or date.today()
+    horizon = (today + timedelta(days=COURSE_WARN_DAYS)).isoformat()
+    meets = conn.execute(
+        """SELECT * FROM competitions WHERE status NOT IN ('complete','cancelled')
+           AND (end_date IS NULL OR end_date >= ?) AND start_date IS NOT NULL AND start_date <= ?""",
+        (today.isoformat(), horizon)).fetchall()
+    raised = []
+    for competition in meets:
+        rows = {r["id"]: r for r in conn.execute(
+            """SELECT * FROM competition_officials WHERE competition_id = ? AND status != 'withdrawn'""",
+            (competition["id"],))}
+        needed = set()
+        for session in load_sessions(conn, competition["id"]):
+            for position in duty_roster(conn, competition, session)["positions"]:
+                if position.get("needs_course") and position.get("official_id"):
+                    needed.add(position["official_id"])
+        lines = []
+        for official_id, row in rows.items():
+            if not row["cert_code"] and official_id not in needed:
+                continue
+            if row["cert_code"]:
+                row = check_official_cert(conn, row)
+            ok, why = course_status(row, competition)
+            if ok is None:
+                continue
+            key = why if ok is False else None
+            if key and key != row["cert_warned"]:
+                lines.append(f"• {row['full_name']}: {why}")
+            if key != row["cert_warned"]:
+                conn.execute("UPDATE competition_officials SET cert_warned = ? WHERE id = ?",
+                             (key, official_id))
+        if lines:
+            title = competition["short_name"] or competition["name"]
+            text = (f"Course certificates, {title} (starts {competition['start_date']}): "
+                    f"{len(lines)} official(s) need attention")
+            notify(conn, staff_user_ids(conn), "officials", text, email=False)
+            message = (text + "\n\n" + "\n".join(lines) + "\n\n"
+                       + portal_link(f"/competition.html?id={competition['id']}")
+                       + f"\n\n— {COMPANY['name']}")
+            notify_email(conn, staff_user_ids(conn), f"{COMPANY['name']}: {text[:80]}", message,
+                         kind="officials")
+            raised.append({"competition_id": competition["id"], "lines": lines})
+        conn.commit()
+    return raised
+
+
+def start_cert_watch(interval_hours=24, once=False):
+    """Once a day, while the exam system is set: see cert_watch_run."""
+    if not EXAM_API_URL:
+        return None
+
+    def loop():
+        while True:
+            conn = None
+            try:
+                conn = connect_db()
+                cert_watch_run(conn)
+            except Exception:
+                pass  # a check that failed today runs again tomorrow
+            finally:
+                if conn is not None:
+                    conn.close()
+            if once:
+                return
+            time.sleep(interval_hours * 3600)
+
+    thread = threading.Thread(target=loop, name="cert-watch", daemon=True)
+    thread.start()
+    return thread
 
 
 # --------------------------------------------------------------------------
@@ -26700,6 +27165,41 @@ TRANSLATIONS = {
             "# ช่วงการแข่งขัน · พร้อม # · ยังว่าง # ตำแหน่ง",
         "# race(s) · # ready to start": "# การแข่ง · พร้อมเริ่ม #",
         "# position(s) vacant": "ยังว่าง # ตำแหน่ง",
+        # --- officials & course certificates (the exam system link) ---
+        "Officials & course certificates": "เจ้าหน้าที่และใบประกาศหลักสูตร",
+        "Exam system link": "เชื่อมกับระบบสอบ",
+        "Officials sit their course in the exam system and get a certificate number. Send the "
+        "panel there as an invite list, keep each certificate number here, and a position that "
+        "asks for the course flags anybody whose certificate is missing, revoked or runs out "
+        "before the meet ends.":
+            "เจ้าหน้าที่สอบหลักสูตรในระบบสอบและได้เลขใบประกาศ ส่งรายชื่อคณะเจ้าหน้าที่ไปเป็นรายชื่อเชิญสอบ "
+            "เก็บเลขใบประกาศของแต่ละคนไว้ที่นี่ แล้วตำแหน่งที่กำหนดให้ต้องผ่านหลักสูตรจะแจ้งเตือนผู้ที่ไม่มีใบประกาศ "
+            "ใบประกาศถูกยกเลิก หรือหมดอายุก่อนจบการแข่งขัน",
+        "Course this meet asks for": "หลักสูตรที่การแข่งขันนี้กำหนด",
+        "empty = any valid certificate": "ว่าง = ใบประกาศที่ยังใช้ได้ใบใดก็ได้",
+        "Save the course asked for": "บันทึกหลักสูตรที่กำหนด",
+        "Download the invite list for the exam system": "ดาวน์โหลดรายชื่อเชิญสอบสำหรับระบบสอบ",
+        "Check every certificate now": "ตรวจใบประกาศทั้งหมดตอนนี้",
+        "# official(s) · # without e-mail · certificates checked daily":
+            "เจ้าหน้าที่ # คน · ไม่มีอีเมล # คน · ตรวจใบประกาศทุกวัน",
+        "# official(s) · # without e-mail · exam system not set — not checked":
+            "เจ้าหน้าที่ # คน · ไม่มีอีเมล # คน · ยังไม่ได้ตั้งค่าระบบสอบ — ยังไม่ตรวจ",
+        "No officials appointed yet.": "ยังไม่ได้แต่งตั้งเจ้าหน้าที่",
+        "Certificate number": "เลขใบประกาศ",
+        "Certificate state": "สถานะใบประกาศ",
+        "Valid": "ใช้ได้",
+        "Expired": "หมดอายุแล้ว",
+        "Revoked": "ถูกยกเลิก",
+        "Number not found": "ไม่พบเลขนี้",
+        "Not checked yet": "ยังไม่ได้ตรวจ",
+        "needs the course": "ต้องผ่านหลักสูตร",
+        "Course certificate": "ใบประกาศหลักสูตร",
+        "no course certificate": "ไม่มีใบประกาศหลักสูตร",
+        "course certificate not checked yet": "ยังไม่ได้ตรวจใบประกาศหลักสูตร",
+        "course certificate number not found": "ไม่พบเลขใบประกาศหลักสูตร",
+        "course certificate revoked": "ใบประกาศหลักสูตรถูกยกเลิก",
+        "course certificate expired": "ใบประกาศหลักสูตรหมดอายุ",
+        "course certificate is for another course": "ใบประกาศหลักสูตรเป็นของหลักสูตรอื่น",
         "Chairman": "ประธานกรรมการ",
         "Vice Chairman": "รองประธานกรรมการ",
         "Chief Finish Judge": "หัวหน้าผู้ตัดสินเส้นชัย",
@@ -31155,6 +31655,27 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       </div>
 
       <div class="card section-title">
+        <div class="card-head"><h2>Officials &amp; course certificates</h2>
+          <span class="muted" id="cc-note">Exam system link</span></div>
+        <p class="muted sub">Officials sit their course in the exam system and get a certificate
+          number. Send the panel there as an invite list, keep each certificate number here, and a
+          position that asks for the course flags anybody whose certificate is missing, revoked or
+          runs out before the meet ends.</p>
+        <div class="grid-3">
+          <div><label for="cc-course">Course this meet asks for</label>
+            <input id="cc-course" type="text" maxlength="160"
+              placeholder="empty = any valid certificate" /></div>
+        </div>
+        <div class="actions">
+          <button class="small" id="cc-course-save">Save the course asked for</button>
+          <button class="small" id="cc-export-btn">Download the invite list for the exam system</button>
+          <button class="small" id="cc-check-btn">Check every certificate now</button>
+        </div>
+        <div id="cc-error" class="field-error" style="display:none"></div>
+        <div id="cc-list" style="margin-top:12px;">Loading&hellip;</div>
+      </div>
+
+      <div class="card section-title">
         <div class="card-head"><h2>Duty roster</h2>
           <span class="muted" id="duty-note">Who is on which position</span></div>
         <p class="muted sub">A panel is appointed for the week &mdash; three
@@ -33119,6 +33640,49 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       } catch (e) { showError("ow-error", e.message); }
     }
 
+    /* ---------- officials & course certificates (exam system) ---------- */
+    const CERT_STATE = { valid: "Valid", expired: "Expired", revoked: "Revoked",
+                         not_found: "Number not found" };
+    async function loadCourseCerts() {
+      try {
+        const [course, data] = await Promise.all([
+          api(`/api/competitions/${competitionId}/exam-course`),
+          api(`/api/competitions/${competitionId}/officials`)]);
+        $("cc-course").value = course.exam_course || "";
+        const people = data.items.filter((o) => o.status !== "withdrawn");
+        const noMail = people.filter((o) => !o.email).length;
+        $("cc-note").textContent = `${people.length} official(s) · ${noMail} without e-mail · `
+          + (course.exam_api ? "certificates checked daily" : "exam system not set — not checked");
+        $("cc-list").innerHTML = people.length === 0
+          ? `<p class="muted">No officials appointed yet.</p>`
+          : `<table class="data"><thead><tr><th>Official</th><th style="width:220px;">E-mail</th>
+              <th style="width:170px;">Certificate number</th><th>Certificate state</th>
+              <th style="width:90px;"></th></tr></thead><tbody>${people.map((o) => {
+                const state = o.cert_code ? (o.cert_state
+                  ? `<span class="${o.cert_state === "valid" ? "field-ok" : "field-error"}">`
+                    + `${esc(CERT_STATE[o.cert_state] || o.cert_state)}</span>` : `<span class="muted">Not checked yet</span>`)
+                  : `<span class="muted">—</span>`;
+                return `<tr><td>${esc(o.full_name)}<div class="muted">${esc(o.function_label)}</div></td>
+                  <td><input type="email" data-cc-mail="${o.id}" value="${esc(o.email || "")}"
+                    aria-label="E-mail" /></td>
+                  <td><input type="text" data-cc-code="${o.id}" value="${esc(o.cert_code || "")}"
+                    placeholder="XXXX-XXXX-XXXX" maxlength="40" aria-label="Certificate number" /></td>
+                  <td>${state}${o.cert_course ? `<div class="muted fine">${esc(o.cert_course)}</div>` : ""}
+                    ${o.cert_expires ? `<div class="muted fine">until ${esc(formatDate(o.cert_expires))}</div>` : ""}</td>
+                  <td><button class="small" data-cc-save="${o.id}">Save</button></td></tr>`;
+              }).join("")}</tbody></table>`;
+        $("cc-list").querySelectorAll("[data-cc-save]").forEach((b) =>
+          b.addEventListener("click", () => guard("cc-error", async () => {
+            const id = b.dataset.ccSave;
+            await api(`/api/officials/${id}`, { method: "PATCH", body: JSON.stringify({
+              email: document.querySelector(`[data-cc-mail="${id}"]`).value.trim(),
+              cert_code: document.querySelector(`[data-cc-code="${id}"]`).value.trim() }) });
+            await loadCourseCerts();
+            await loadDuties();
+          })));
+      } catch (e) { showError("cc-error", e.message); }
+    }
+
     /* ---------- the duty roster ---------- */
     let dutyData = null;
     async function loadDuties() {
@@ -33151,12 +33715,14 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
                 <th style="width:170px;">State</th></tr></thead>
                 <tbody>${s.positions.map((p, i) => `<tr>
                   <td>${esc(p.function_label)}${p.min_grade_label
-                    ? `<div class="muted">needs ${esc(p.min_grade_label)}</div>` : ""}</td>
+                    ? `<div class="muted">needs ${esc(p.min_grade_label)}</div>` : ""}${p.needs_course
+                    ? `<div class="muted">needs the course</div>` : ""}</td>
                   <td class="muted">${esc(p.position_label || "")}</td>
                   <td><select data-duty="${s.session_id}:${p.function}:${p.position}">
                     <option value="">— vacant —</option>${people}</select>
                     ${p.licence_ok === false
-                      ? `<div class="field-error">below the grade this position asks for</div>` : ""}</td>
+                      ? `<div class="field-error">below the grade this position asks for</div>` : ""}
+                    ${p.course_note ? `<div class="field-error">${esc(p.course_note)}</div>` : ""}</td>
                   <td>${p.duty_id ? `<select data-dutystate="${p.duty_id}">
                         ${data.statuses.map((st) =>
                           `<option value="${st.code}">${esc(st.label)}</option>`).join("")}
@@ -34009,7 +34575,8 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         if (btn.dataset.pane === "training") await loadTraining();
         if (btn.dataset.pane === "reports") { await loadReports(); await loadCertificates(); }
         if (btn.dataset.pane === "schedule") {
-          await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadDuties();
+          await loadPhases(); await loadMeetings(); await loadCeremonies(); await loadCourseCerts();
+          await loadDuties();
         }
         if (btn.dataset.pane === "prices" && !rates) await loadRates();
         if (btn.dataset.pane === "accreditation" && !designations) {
@@ -34193,14 +34760,18 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
       shape.panel.forEach((p) => { current[p.function] = p; });
       $("duty-panel-rows").innerHTML = `<table class="data"><thead><tr><th>Position</th>
         <th style="width:110px;" class="num">How many</th>
-        <th style="width:230px;">Licence it asks for</th></tr></thead><tbody>
+        <th style="width:230px;">Licence it asks for</th>
+        <th style="width:130px;">Course certificate</th></tr></thead><tbody>
         ${shape.functions.map((f) => `<tr>
           <td>${esc(f.label)}</td>
           <td><input data-panel="${f.code}" type="number" min="0" max="40" class="num"
             style="width:80px;" value="${current[f.code] ? current[f.code].needed : ""}" /></td>
           <td><select data-panelgrade="${f.code}"><option value="">any</option>
             ${shape.grades.map((g) => `<option value="${g.code}">${esc(g.label)}</option>`).join("")}
-          </select></td></tr>`).join("")}</tbody></table>`;
+          </select></td>
+          <td><label class="check"><input type="checkbox" data-panelcourse="${f.code}"
+            ${current[f.code] && current[f.code].needs_course ? "checked" : ""} /> needed</label></td>
+          </tr>`).join("")}</tbody></table>`;
       shape.functions.forEach((f) => {
         const sel = document.querySelector(`[data-panelgrade="${f.code}"]`);
         if (sel) sel.value = (current[f.code] && current[f.code].min_grade) || "";
@@ -34213,11 +34784,31 @@ COMPETITION_TEMPLATE = r'''<!doctype html>
         .filter((el) => el.value !== "" && Number(el.value) > 0)
         .map((el) => ({ function: el.dataset.panel, needed: Number(el.value),
                         min_grade: (document.querySelector(
-                          `[data-panelgrade="${el.dataset.panel}"]`) || {}).value || null }));
+                          `[data-panelgrade="${el.dataset.panel}"]`) || {}).value || null,
+                        needs_course: !!(document.querySelector(
+                          `[data-panelcourse="${el.dataset.panel}"]`) || {}).checked }));
       await api(`/api/competitions/${competitionId}/panel`,
         { method: "PUT", body: JSON.stringify({ panel }) });
       show("duty-panel-box", false);
       await loadDuties();
+    }));
+
+    $("cc-course-save").addEventListener("click", () => guard("cc-error", async () => {
+      await api(`/api/competitions/${competitionId}/exam-course`,
+        { method: "PUT", body: JSON.stringify({ exam_course: $("cc-course").value.trim() }) });
+      await loadCourseCerts();
+      await loadDuties();
+    }));
+    $("cc-export-btn").addEventListener("click", () => guard("cc-error", async () => {
+      await downloadFile(`/api/competitions/${competitionId}/officials/exam-export`);
+    }));
+    $("cc-check-btn").addEventListener("click", () => guard("cc-error", async () => {
+      const done = await api(`/api/competitions/${competitionId}/officials/check-certs`,
+        { method: "POST", body: "{}" });
+      await loadCourseCerts();
+      await loadDuties();
+      showError("cc-error", `${done.checked} certificate(s) checked`
+        + (done.failed ? `, ${done.failed} not answered — try again later.` : "."));
     }));
 
     $("duty-rota-btn").addEventListener("click", () => guard("duty-error", async () => {
@@ -39472,6 +40063,105 @@ def run_selftest():
             smtplib.SMTP = original_smtp
             globals()["SMTP_HOST"] = ""
 
+        # --- email through the Gmail API (Railway Hobby blocks SMTP) -------------
+        gmail_calls = []
+        gmail_plan = {"token_status": 200, "send": [200]}
+        fake_secret, fake_refresh = "selftest-client-secret-xyz", "selftest-refresh-token-xyz"
+
+        def gmail_stub(url, data, headers):
+            gmail_calls.append({"url": url, "data": data, "headers": dict(headers)})
+            if url == GMAIL_TOKEN_URL:
+                if gmail_plan["token_status"] != 200:
+                    return gmail_plan["token_status"], {"error": "invalid_grant"}
+                n = sum(1 for c in gmail_calls if c["url"] == GMAIL_TOKEN_URL)
+                return 200, {"access_token": f"access-{n}", "expires_in": 3599}
+            status = gmail_plan["send"].pop(0) if gmail_plan["send"] else 200
+            if status == 200:
+                return 200, {"id": "msg-1"}
+            return status, {"error": {"code": status, "status": "UNAUTHENTICATED" if status == 401
+                                      else "FAILED_PRECONDITION"}}
+
+        gmail_saved = {k: globals()[k] for k in ("GMAIL_CLIENT_ID", "GMAIL_CLIENT_SECRET",
+                                                  "GMAIL_REFRESH_TOKEN", "GMAIL_FROM")}
+        original_smtp = smtplib.SMTP
+
+        def no_smtp(*args, **kwargs):
+            raise AssertionError("SMTP must not be used when the Gmail API is set")
+        try:
+            globals().update(GMAIL_CLIENT_ID="selftest.apps.googleusercontent.com",
+                             GMAIL_CLIENT_SECRET=fake_secret, GMAIL_REFRESH_TOKEN=fake_refresh,
+                             GMAIL_FROM="", _gmail_http_stub=gmail_stub)
+            _gmail_access.update(token=None, until=0.0)
+            globals()["SMTP_HOST"] = "smtp.test.invalid"
+            smtplib.SMTP = no_smtp
+            check("the Gmail API wins over an SMTP host", email_transport() == "gmail", email_transport())
+            globals()["SMTP_HOST"] = ""
+            check("and turns email on by itself", email_enabled(), email_transport())
+
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note one."})
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note two."})
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            conn.close()
+            token_calls = [c for c in gmail_calls if c["url"] == GMAIL_TOKEN_URL]
+            send_calls = [c for c in gmail_calls if c["url"] == GMAIL_SEND_URL]
+            check("queued mail goes out through the Gmail API", sent >= 2 and failed == 0, (sent, failed))
+            check("one sign-in serves several messages", len(token_calls) == 1, len(token_calls))
+            check("the sign-in uses the refresh token",
+                  b"grant_type=refresh_token" in token_calls[0]["data"], token_calls[0]["data"][:80])
+            raws = [base64.urlsafe_b64decode(json.loads(c["data"].decode("utf-8")).get("raw", "") + "==")
+                    .decode("utf-8", "replace") for c in send_calls]
+            raw = next((r for r in raws if "Gmail note one" in r), "")
+            check("the message is sent as raw MIME with the bearer token",
+                  "To:" in raw and all(c["headers"].get("Authorization") == "Bearer access-1"
+                                       for c in send_calls), raws[:1])
+            check("from the shop's name and address",
+                  COMPANY["name"] in raw and COMPANY["email"] in raw, raw[:200])
+
+            # an expired access token: one fresh sign-in, then it goes
+            gmail_calls.clear()
+            gmail_plan["send"] = [401, 200]
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note three."})
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            conn.close()
+            check("a refused access token is renewed once and the mail still goes",
+                  sent == 1 and failed == 0
+                  and sum(1 for c in gmail_calls if c["url"] == GMAIL_TOKEN_URL) == 1, (sent, failed))
+
+            # Google refusing the sign-in: kept, retried, and the error names no secret
+            _gmail_access.update(token=None, until=0.0)
+            gmail_plan["token_status"] = 400
+            call("POST", f"/api/orders/{order_id}/messages", staff_token, {"body": "Gmail note four."})
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            row = conn.execute("SELECT * FROM email_outbox ORDER BY id DESC LIMIT 1").fetchone()
+            conn.close()
+            check("a refused Gmail sign-in keeps the message for a retry",
+                  failed == 1 and row["status"] == "queued" and "invalid_grant" in (row["last_error"] or ""),
+                  dict(row))
+            check("and the error never carries the secret or a token",
+                  not any(s in (row["last_error"] or "") for s in (fake_secret, fake_refresh, "access-")),
+                  row["last_error"])
+            gmail_plan["token_status"] = 200
+
+            status, outbox_view = call("GET", "/api/email/outbox", admin_token)
+            check("the outbox page says mail goes through the Gmail API",
+                  status == 200 and outbox_view["host"] == "Gmail API", outbox_view.get("host"))
+            check("and never shows the Gmail keys",
+                  fake_secret not in json.dumps(outbox_view) and fake_refresh not in json.dumps(outbox_view),
+                  "keys found")
+            conn = connect_db()
+            sent, failed = drain_outbox(conn)
+            conn.execute("UPDATE email_outbox SET status = 'sent' WHERE status = 'queued'")
+            conn.commit()
+            conn.close()
+        finally:
+            smtplib.SMTP = original_smtp
+            globals().update(gmail_saved, _gmail_http_stub=None, SMTP_HOST="")
+            _gmail_access.update(token=None, until=0.0)
+        check("with neither set, email is off again", not email_enabled(), email_transport())
+
         # --- paperwork ---------------------------------------------------------------
         voucher = io.BytesIO(b"%PDF-1.4 pretend hotel voucher")
         response = client.post("/api/orders/8/attachments",
@@ -43722,6 +44412,150 @@ def run_selftest():
               response.status_code == 200 and "Benjarat" in duty_csv
               and "Chief Timekeeper" in duty_csv, duty_csv[:200])
 
+        # --- course certificates from the exam system -----------------------------------
+        # The exam system is never called from here: a stub answers as its
+        # verifyCert action would. Made-up numbers and people.
+        global _exam_cert_stub
+        asked = []
+        far = int(datetime(2030, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        soon = int(datetime(2026, 7, 1, tzinfo=timezone.utc).timestamp() * 1000)
+        answers = {
+            "AAAA-BBBB-CCCC": {"state": "valid", "courseTh": "หลักสูตรผู้ตัดสิน",
+                               "courseEn": "Swimming Officials Course", "examEn": "Post-test",
+                               "expiresAt": far, "name": "Somyut Dongbung"},
+            "DDDD-EEEE-FFFF": {"state": "revoked", "courseEn": "Swimming Officials Course"},
+            "GGGG-HHHH-JJJJ": {"state": "valid", "courseEn": "Swimming Officials Course",
+                               "expiresAt": soon},
+            "KKKK-MMMM-NNNN": {"state": "valid", "courseEn": "Diving Judges Course",
+                               "expiresAt": far},
+        }
+
+        def stub(code):
+            asked.append(code)
+            return answers.get(code, {"state": "not_found"})
+        _exam_cert_stub = stub
+        try:
+            check("a certificate number is tidied the way the exam system prints it",
+                  clean_cert_code("aaaa bbbb cccc") == "AAAA-BBBB-CCCC"
+                  and clean_cert_code("https://learn.example/?verify=AAAA-BBBB-CCCC#verify")
+                  == "AAAA-BBBB-CCCC" and clean_cert_code("") is None)
+            try:
+                clean_cert_code("ABCD-EFGH-IJK0")
+                check("a number with letters the exam system never uses is refused", False)
+            except ApiError:
+                check("a number with letters the exam system never uses is refused", True)
+
+            jos = [o for o in appointed if o["function"] == "JOS"]
+            status, saved = call("PATCH", f"/api/officials/{jos[0]['id']}", staff_token,
+                                 {"cert_code": "aaaabbbbcccc", "email": "jos.one@example.org"})
+            check("saving a certificate number asks the exam system and keeps its answer",
+                  status == 200 and saved["cert_code"] == "AAAA-BBBB-CCCC"
+                  and saved["cert_state"] == "valid" and saved["cert_expires"] == "2030-01-01"
+                  and "Swimming Officials Course" in (saved["cert_course"] or "")
+                  and asked == ["AAAA-BBBB-CCCC"], saved)
+            status, bad = call("PATCH", f"/api/officials/{jos[0]['id']}", staff_token,
+                               {"cert_code": "not a number"})
+            check("and a number that cannot be one is refused before anything is asked",
+                  status == 400 and len(asked) == 1, bad)
+            call("PATCH", f"/api/officials/{jos[1]['id']}", staff_token,
+                 {"cert_code": "DDDD-EEEE-FFFF"})
+
+            # Item 1: the panel as an invite list in the exam system's shape.
+            response = client.get(f"/api/competitions/{comp_id}/officials/exam-export",
+                                  headers={"Authorization": f"Bearer {staff_token}"})
+            book = zipfile.ZipFile(io.BytesIO(response.get_data()))
+            first_sheet = book.read("xl/worksheets/sheet1.xml").decode("utf-8")
+            names = [n for n in book.namelist() if n.startswith("xl/worksheets/sheet")]
+            check("the invite list downloads as a workbook the exam system reads",
+                  response.status_code == 200 and "ชื่อ-นามสกุล / Full name" in first_sheet
+                  and "อีเมล / E-mail" in first_sheet and "jos.one@example.org" in first_sheet,
+                  first_sheet[:300])
+            _, panel_now = call("GET", f"/api/competitions/{comp_id}/officials", staff_token)
+            no_mail = [o for o in panel_now["items"]
+                       if o["status"] != "withdrawn" and not o.get("email")]
+            check("with anybody who has no e-mail on a second sheet, not in front of the exam system",
+                  len(names) == 2 and len(no_mail) > 0
+                  and all(o["full_name"] not in first_sheet for o in no_mail)
+                  and response.headers.get("X-Without-Email") == str(len(no_mail)),
+                  (names, response.headers.get("X-Without-Email")))
+            status, _ = call("GET", f"/api/competitions/{comp_id}/officials/exam-export",
+                             biz_admin_token)
+            check("and a team cannot download it", status == 403, status)
+
+            # Item 3: a position that asks for the course.
+            status, _ = call("PUT", f"/api/competitions/{comp_id}/sessions/{first['id']}/panel",
+                             staff_token,
+                             {"panel": [{"function": "REF", "needed": 1, "min_grade": "WA_BRONZE"},
+                                        {"function": "START", "needed": 1},
+                                        {"function": "CTK", "needed": 1},
+                                        {"function": "JOS", "needed": 2, "needs_course": True}]})
+            status, sheet = call("GET", f"/api/competitions/{comp_id}/duties?session_id={first['id']}",
+                                 staff_token)
+            keep = [{"function": p["function"], "position": p["position"],
+                     "official_id": p["official_id"]}
+                    for p in sheet["sessions"][0]["positions"]
+                    if p["official_id"] and p["function"] != "JOS"]
+            status, sheet = call("PUT", f"/api/competitions/{comp_id}/sessions/{first['id']}/duties",
+                                 staff_token,
+                                 {"duties": keep + [{"function": "JOS", "position": 1,
+                                                     "official_id": jos[0]["id"]},
+                                                    {"function": "JOS", "position": 2,
+                                                     "official_id": jos[1]["id"]}]})
+            judges = [p for p in sheet["positions"] if p["function"] == "JOS"]
+            check("a position can ask for the course, and a valid certificate passes it",
+                  all(p["needs_course"] for p in judges) and judges[0]["course_ok"] is True, judges)
+            check("a revoked certificate is flagged, not refused",
+                  judges[1]["official_id"] == jos[1]["id"] and judges[1]["course_ok"] is False
+                  and any("revoked" in p for p in sheet["problems"]), sheet["problems"])
+
+            call("PATCH", f"/api/officials/{jos[1]['id']}", staff_token,
+                 {"cert_code": "GGGG-HHHH-JJJJ"})
+            status, sheet = call("GET", f"/api/competitions/{comp_id}/duties?session_id={first['id']}",
+                                 staff_token)
+            late = [p for p in sheet["sessions"][0]["positions"] if p["function"] == "JOS"][1]
+            check("a certificate that runs out before the meet ends is flagged",
+                  late["course_ok"] is False and "before the meet ends" in late["course_note"], late)
+
+            call("PATCH", f"/api/officials/{jos[1]['id']}", staff_token,
+                 {"cert_code": "KKKK-MMMM-NNNN"})
+            status, chosen = call("PUT", f"/api/competitions/{comp_id}/exam-course", staff_token,
+                                  {"exam_course": "swimming officials"})
+            status, sheet = call("GET", f"/api/competitions/{comp_id}/duties?session_id={first['id']}",
+                                 staff_token)
+            judges = [p for p in sheet["sessions"][0]["positions"] if p["function"] == "JOS"]
+            check("with the meet's course set, a certificate for another course is flagged",
+                  chosen["exam_course"] == "swimming officials" and judges[0]["course_ok"] is True
+                  and judges[1]["course_ok"] is False
+                  and "another course" in judges[1]["course_note"], judges)
+
+            status, rechecked = call("POST", f"/api/competitions/{comp_id}/officials/check-certs",
+                                     staff_token, {})
+            check("every certificate can be asked about again at once",
+                  status == 200 and rechecked["checked"] == 2 and rechecked["failed"] == 0, rechecked)
+
+            # The daily watch: a meet starting within the warning days, told once.
+            with app.app_context():
+                wconn = db()
+                meet = load_competition(wconn, comp_id)
+                start = date.fromisoformat(str(meet["start_date"])[:10])
+                first_run = cert_watch_run(wconn, today=start - timedelta(days=10))
+                second_run = cert_watch_run(wconn, today=start - timedelta(days=9))
+                early = cert_watch_run(wconn, today=start - timedelta(days=COURSE_WARN_DAYS + 30))
+                told = wconn.execute(
+                    "SELECT COUNT(*) AS n FROM notifications WHERE kind = 'officials'").fetchone()["n"]
+            check("the daily check tells staff about a certificate that went wrong",
+                  len(first_run) == 1 and any("another course" in line
+                                              for line in first_run[0]["lines"]) and told > 0,
+                  first_run)
+            check("once, not every day", second_run == [], second_run)
+            check("and says nothing about a meet still months away", early == [], early)
+        finally:
+            _exam_cert_stub = None
+        status, quiet = call("POST", f"/api/competitions/{comp_id}/officials/check-certs",
+                             staff_token, {})
+        check("without the exam system's address there is nothing to check against",
+              status == 400 and "PORTAL_EXAM_API" in quiet.get("error", ""), quiet)
+
         # --- the public scoreboard --------------------------------------------------------
         # A championship exists to produce a result, and the result is public.
         # What is public is a name, a team, a time and a place — and nothing
@@ -45618,12 +46452,18 @@ if __name__ == "__main__":
                   f"{LOCAL_CURRENCY}/{CATALOGUE_CURRENCY} until an administrator sets one.")
     if opts["email"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         if start_email_worker():
-            print(f"Email: queued and sent through {SMTP_HOST}:{SMTP_PORT} every {EMAIL_INTERVAL_SECONDS:g}s")
+            print(f"Email: queued and sent through {email_route_label()} every {EMAIL_INTERVAL_SECONDS:g}s")
             if not BASE_URL:
                 print("! PORTAL_BASE_URL is not set, so links in outgoing email will be relative "
                       "and unclickable. Set it to this portal's address.")
         else:
-            print("Email: no SMTP host set — notifications stay inside the portal.")
+            print("Email: neither Gmail API nor an SMTP host is set — notifications stay inside the portal.")
+    if not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true":
+        if start_cert_watch():
+            print(f"Course certificates: checked daily against the exam system; staff are told "
+                  f"from {COURSE_WARN_DAYS} days before a meet")
+        else:
+            print("Course certificates: PORTAL_EXAM_API is not set — numbers are kept, not checked.")
     if opts["nightly_backup"] and (not opts["debug"] or os.environ.get("WERKZEUG_RUN_MAIN") == "true"):
         start_backup_scheduler()
         print(f"Backups: nightly at {int(os.environ.get('PORTAL_BACKUP_HOUR') or 3):02d}:00 into "
