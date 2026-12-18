@@ -25,6 +25,18 @@ and PyJWT — because that is what makes it deployable.
 
 ## Competitions, in depth
 
+### Officials' course certificates come from the exam system
+Officials sit their course in TransCOM's exam system. A meet's Schedule tab now
+has a card for that. It downloads the panel as an invite list the exam system
+reads as-is; people without an e-mail go on a separate sheet. It keeps each
+official's certificate number, typed in or imported with the officials list,
+and checks it with the exam system's public `verifyCert`. A position in the
+panel can now ask for the course. Anybody on it is flagged if their
+certificate is missing, revoked, not found, for another course, or runs out
+before the meet ends. A daily check, for meets under way or starting within
+30 days, tells staff once about each problem. `PORTAL_EXAM_API` switches the
+checks on; only the certificate number is sent.
+
 ### The administrator dresses the whole system
 The front page could carry a banner photograph and a colour, but every page
 behind sign-in looked the same everywhere. Settings → Front page now has a

@@ -680,6 +680,36 @@ dozen sessions. That rota was being worked out on paper the night before.
   page of what is still vacant and a page of how many sessions each official
   has been given.
 
+#### Course certificates from the exam system
+
+Officials sit their course in TransCOM's exam system (the Learning Platform)
+and get a certificate number such as `ABCD-EFGH-JKMN`. The Schedule tab has a
+card, "Officials & course certificates", that links the two:
+
+- **Download the invite list for the exam system**: an `.xlsx` of the panel
+  with the headings the exam system's people tab reads (No., full name,
+  e-mail, organisation). Officials without an e-mail are put on a second
+  sheet. They are not invited, because the exam system sends codes by e-mail.
+- **Keep each official's certificate number**, typed on the card or brought in
+  with the officials list (columns "Certificate no." / "Cert code"; a pasted
+  `?verify=` link works too). Each number is checked with the exam system's
+  public `verifyCert`, which gives the state (valid / expired / revoked / not
+  found), the course and the expiry date.
+- **A position can ask for the course** (the "Course certificate" tick in the
+  panel editor). An official on that position is flagged if they have no
+  certificate, or if it is revoked, not found, or runs out before the meet
+  ends. They are also flagged if it is for a different course from the one the
+  meet asks for. "Course this meet asks for" is matched as words in the
+  course or exam name; leave it empty to accept any valid certificate.
+- **A daily check** runs while a meet is under way or starts within
+  `PORTAL_COURSE_WARN_DAYS` days (default 30). It re-checks the numbers and
+  tells staff once about each problem, in the portal and by e-mail.
+
+Set `PORTAL_EXAM_API` to the exam system's Web App `/exec` address to switch
+the checks on (`PORTAL_EXAM_API_TIMEOUT`, default 15 seconds). Without it the
+numbers are kept but not checked, and the invite list still downloads. Only
+the certificate number is sent, never a name or an e-mail.
+
 ### Training pools
 
 > *"FCI-01B  Training Facility  Pool (Swimming) — Assumption University  330 USD/Day
